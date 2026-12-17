@@ -15,6 +15,15 @@ st.set_page_config(
 
 APP_DIR = Path(__file__).parent
 
+# 오렌지3 학습 데이터의 클래스 번호(0.0, 1.0, 2.0, 3.0...)에 맞춰 실제 품종명을 입력하세요.
+BREED_MAP = {
+    0: "골든 리트리버",
+    1: "푸들",
+    2: "말티즈",
+    3: "시바견",
+    # 필요한 만큼 추가하세요.
+}
+
 
 def find_model_file() -> Path | None:
     for name in ("dog.pkcls", "model.pkl"):
@@ -120,7 +129,6 @@ def image_to_feature_vector(img: Image.Image, target_dim: int) -> np.ndarray:
     rgb = img.convert("RGB").resize((64, 64))
     arr = np.asarray(rgb, dtype=np.float32) / 255.0
 
-    # RGB 채널 축소(16x16x3 = 768) + 색상 히스토그램(3*16 = 48) 결합 후 타겟 차원으로 정렬
     small = np.asarray(img.convert("RGB").resize((16, 16)), dtype=np.float32).flatten() / 255.0
     hist_parts = []
     for c in range(3):
@@ -151,23 +159,30 @@ def load_reference_dataset(uploaded_csv, default_csv: Path | None) -> pd.DataFra
     return None
 
 
-def map_label_with_dataset(pred_label, df_ref: pd.DataFrame | None) -> str:
-    """데이터셋에 라벨 매핑 열(예: label/class/breed/품종명)이 있으면 함께 표시"""
-    if df_ref is None or df_ref.empty:
-        return str(pred_label)
+def format_breed_name(raw_label, df_ref: pd.DataFrame | None = None) -> str:
+    """예측된 숫자 클래스(예: 3.0)를 BREED_MAP 또는 데이터셋의 품종 이름으로 변환"""
+    try:
+        num_val = float(raw_label)
+        int_val = int(num_val)
+    except (ValueError, TypeError):
+        num_val = None
+        int_val = None
 
-    # 예측값이 데이터셋의 행 인덱스나 코드 열과 일치하는지 탐색
-    for candidate_col in df_ref.columns:
-        col_str = candidate_col.lower()
-        if any(k in col_str for k in ("breed", "품종", "label", "class", "name", "이름")):
-            # 숫자 인덱스 형태인 경우
-            try:
-                idx = int(pred_label)
-                if candidate_col != df_ref.columns[-1] and 0 <= idx < len(df_ref):
-                    return f"{pred_label} ({df_ref.iloc[idx][candidate_col]})"
-            except (ValueError, TypeError):
-                pass
-    return str(pred_label)
+    if int_val is not None:
+        if int_val in BREED_MAP:
+            return BREED_MAP[int_val]
+        if num_val in BREED_MAP:
+            return BREED_MAP[num_val]
+
+    if df_ref is not None and not df_ref.empty and int_val is not None:
+        for col in df_ref.columns:
+            if any(k in col.lower() for k in ("breed", "품종", "label", "class", "name", "이름")):
+                if 0 <= int_val < len(df_ref):
+                    candidate = str(df_ref.iloc[int_val][col]).strip()
+                    if candidate and not candidate.replace(".", "", 1).isdigit():
+                        return candidate
+
+    return str(raw_label)
 
 
 st.title("🐶 사진 업로드 품종 판별 웹앱")
@@ -225,7 +240,8 @@ with st.sidebar:
     st.write(f"- **모델:** `{model_name}` (특성 `{n_features}`개)")
     st.write(f"- **데이터셋:** `{dataset_name}`")
     if classes:
-        st.write(f"- **모델 클래스:** `{classes}`")
+        mapped_classes = [format_breed_name(c, df_dataset) for c in classes]
+        st.write(f"- **분류 품종:** `{mapped_classes}`")
 
 col_left, col_right = st.columns([1, 1.2])
 
@@ -248,24 +264,23 @@ with col_right:
         if st.button("품종 판별하기", type="primary"):
             X_img = image_to_feature_vector(image, n_features)
             pred = clf.predict(X_img)[0]
-            mapped_label = map_label_with_dataset(pred, df_dataset)
+            breed_name = format_breed_name(pred, df_dataset)
 
-            st.success(f"**판별 결과:** `{mapped_label}`")
+            st.success(f"**판별된 품종:** `{breed_name}` (모델 출력값: `{pred}`)")
 
             if hasattr(clf, "predict_proba"):
                 probs = clf.predict_proba(X_img)[0]
                 cls_labels = classes if classes else [f"class_{i}" for i in range(len(probs))]
                 prob_df = pd.DataFrame(
                     {
-                        "클래스": [map_label_with_dataset(c, df_dataset) for c in cls_labels],
+                        "품종": [format_breed_name(c, df_dataset) for c in cls_labels],
                         "예측 확률": probs,
                     }
                 ).sort_values("예측 확률", ascending=False)
 
                 st.dataframe(prob_df, use_container_width=True, hide_index=True)
-                st.bar_chart(prob_df.set_index("클래스")["예측 확률"])
+                st.bar_chart(prob_df.set_index("품종")["예측 확률"])
 
-            # 데이터셋이 있으면 수치 특성 열 기준으로 가장 가까운 샘플도 함께 보여줌
             if df_dataset is not None and not df_dataset.empty:
                 numeric_cols = df_dataset.select_dtypes(include=[np.number]).columns.tolist()
                 if len(numeric_cols) >= min(n_features, 5):
