@@ -205,4 +205,79 @@ if model_bytes is None:
 try:
     clf, n_features, classes = load_model_from_bytes(model_bytes)
 except Exception as e:
-    st.error(f"모델 로드 오류
+    st.error(f"모델 로드 오류: {e}")
+    st.stop()
+
+df_dataset = None
+dataset_name = "없음"
+try:
+    df_dataset = load_reference_dataset(uploaded_dataset, default_dataset)
+    if uploaded_dataset is not None:
+        dataset_name = uploaded_dataset.name
+    elif default_dataset is not None:
+        dataset_name = default_dataset.name
+except Exception as e:
+    st.warning(f"데이터셋을 불러오는 중 경고가 발생했습니다: {e}")
+
+with st.sidebar:
+    st.divider()
+    st.subheader("현재 로드된 정보")
+    st.write(f"- **모델:** `{model_name}` (특성 `{n_features}`개)")
+    st.write(f"- **데이터셋:** `{dataset_name}`")
+    if classes:
+        st.write(f"- **모델 클래스:** `{classes}`")
+
+col_left, col_right = st.columns([1, 1.2])
+
+with col_left:
+    st.subheader("📷 사진 업로드")
+    uploaded_photo = st.file_uploader(
+        "품종을 판별할 강아지 사진을 선택하세요",
+        type=["jpg", "jpeg", "png", "webp"],
+    )
+
+    if uploaded_photo is not None:
+        image = Image.open(uploaded_photo)
+        st.image(image, caption=f"업로드된 사진: {uploaded_photo.name}", use_container_width=True)
+
+with col_right:
+    st.subheader("🔍 품종 판별 결과")
+    if uploaded_photo is None:
+        st.info("왼쪽에서 강아지 사진을 업로드하면 품종 판별을 시작합니다.")
+    else:
+        if st.button("품종 판별하기", type="primary"):
+            X_img = image_to_feature_vector(image, n_features)
+            pred = clf.predict(X_img)[0]
+            mapped_label = map_label_with_dataset(pred, df_dataset)
+
+            st.success(f"**판별 결과:** `{mapped_label}`")
+
+            if hasattr(clf, "predict_proba"):
+                probs = clf.predict_proba(X_img)[0]
+                cls_labels = classes if classes else [f"class_{i}" for i in range(len(probs))]
+                prob_df = pd.DataFrame(
+                    {
+                        "클래스": [map_label_with_dataset(c, df_dataset) for c in cls_labels],
+                        "예측 확률": probs,
+                    }
+                ).sort_values("예측 확률", ascending=False)
+
+                st.dataframe(prob_df, use_container_width=True, hide_index=True)
+                st.bar_chart(prob_df.set_index("클래스")["예측 확률"])
+
+            # 데이터셋이 있으면 수치 특성 열 기준으로 가장 가까운 샘플도 함께 보여줌
+            if df_dataset is not None and not df_dataset.empty:
+                numeric_cols = df_dataset.select_dtypes(include=[np.number]).columns.tolist()
+                if len(numeric_cols) >= min(n_features, 5):
+                    use_dim = min(len(numeric_cols), X_img.shape[1])
+                    ref_mat = df_dataset[numeric_cols[:use_dim]].to_numpy(dtype=np.float64)
+                    query_vec = X_img[0, :use_dim]
+                    dists = np.linalg.norm(ref_mat - query_vec, axis=1)
+                    top_idx = int(np.argmin(dists))
+                    st.markdown("#### 📊 데이터셋 내 가장 유사한 샘플")
+                    st.dataframe(df_dataset.iloc[[top_idx]], use_container_width=True, hide_index=True)
+
+if df_dataset is not None and not df_dataset.empty:
+    with st.expander("📁 연결된 데이터셋 미리보기"):
+        st.write(f"총 `{len(df_dataset)}행 × {df_dataset.shape[1]}열`")
+        st.dataframe(df_dataset.head(20), use_container_width=True)
