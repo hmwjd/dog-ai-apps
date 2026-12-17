@@ -1,29 +1,26 @@
+import io
 import pickle
-import types
 from pathlib import Path
 import numpy as np
 import pandas as pd
+from PIL import Image
 from sklearn.linear_model import LogisticRegression
 import streamlit as st
 
 st.set_page_config(
-    page_title="로지스틱 회귀 분류기 웹 앱",
-    page_icon="🍊",
+    page_title="사진 업로드 강아지 품종 판별 웹앱",
+    page_icon="🐶",
     layout="wide",
 )
 
 APP_DIR = Path(__file__).parent
 
 
-def find_default_model_file() -> Path | None:
-    candidates = [
-        APP_DIR / "dog.pkcls",
-        APP_DIR / "model.pkl",
-    ]
-    for path in candidates:
-        if path.exists():
-            return path
-
+def find_model_file() -> Path | None:
+    for name in ("dog.pkcls", "model.pkl"):
+        p = APP_DIR / name
+        if p.exists():
+            return p
     for ext in ("*.pkcls", "*.pkl", "*.joblib"):
         found = sorted(APP_DIR.glob(ext))
         if found:
@@ -31,9 +28,15 @@ def find_default_model_file() -> Path | None:
     return None
 
 
-class _StubObject:
-    """Orange3 등 외부 미설치 클래스를 안전하게 담기 위한 스텁 객체"""
+def find_dataset_file() -> Path | None:
+    for ext in ("*.csv", "*.xlsx"):
+        found = sorted(APP_DIR.glob(ext))
+        if found:
+            return found[0]
+    return None
 
+
+class _StubObject:
     def __init__(self, *args, **kwargs):
         self._args = args
         self._kwargs = kwargs
@@ -49,8 +52,6 @@ class _StubObject:
 
 
 class _OrangeSafeUnpickler(pickle.Unpickler):
-    """Orange3 패키지가 없는 환경에서도 내부 sklearn 모델/도메인 정보를 추출하는 Unpickler"""
-
     def find_class(self, module, name):
         if module == "numpy._core.numeric" and name == "_frombuffer":
             return _frombuffer_compat
@@ -77,13 +78,11 @@ def _scalar_compat(dtype, raw_bytes):
 
 
 def _extract_sklearn_estimator(obj):
-    """Orange3 래퍼 또는 스텁 객체에서 실제 예측 가능한 sklearn 모델을 추출/복원"""
     candidate = getattr(obj, "skl_model", obj)
 
     if hasattr(candidate, "predict") and hasattr(candidate, "coef_"):
         return candidate
 
-    # 스텁으로 복원된 경우 coef_, intercept_, classes_로 LogisticRegression 재구성
     if hasattr(candidate, "coef_") and hasattr(candidate, "intercept_"):
         coef = np.asarray(candidate.coef_, dtype=float)
         intercept = np.asarray(candidate.intercept_, dtype=float)
@@ -103,162 +102,107 @@ def _extract_sklearn_estimator(obj):
     raise ValueError("모델 객체에서 예측 가능한 분류기 정보를 찾을 수 없습니다.")
 
 
-def _extract_feature_names(obj, clf) -> list[str]:
-    domain = getattr(obj, "domain", None)
-    attrs = getattr(domain, "attributes", None)
-    if attrs:
-        names = []
-        for idx, attr in enumerate(attrs):
-            attr_name = getattr(attr, "_name", None) or getattr(attr, "name", None)
-            names.append(str(attr_name) if attr_name else f"n{idx}")
-        if names:
-            return names
-
-    if hasattr(clf, "feature_names_in_"):
-        return [str(x) for x in clf.feature_names_in_]
-
-    n_features = getattr(clf, "n_features_in_", None)
-    if n_features is not None:
-        return [f"n{i}" for i in range(int(n_features))]
-
-    raise ValueError("입력 특성 개수를 확인할 수 없습니다.")
-
-
 @st.cache_resource
 def load_model_from_bytes(raw_bytes: bytes):
     try:
         obj = pickle.loads(raw_bytes)
     except ModuleNotFoundError:
-        import io
-
         obj = _OrangeSafeUnpickler(io.BytesIO(raw_bytes)).load()
 
     clf = _extract_sklearn_estimator(obj)
-    feature_names = _extract_feature_names(obj, clf)
-    return clf, feature_names
+    n_features = int(getattr(clf, "n_features_in_", 628))
+    classes = list(getattr(clf, "classes_", []))
+    return clf, n_features, classes
 
 
-def render_prediction(clf, X: np.ndarray):
-    preds = clf.predict(X)
-    st.subheader("예측 결과")
+def image_to_feature_vector(img: Image.Image, target_dim: int) -> np.ndarray:
+    """업로드된 이미지를 모델 입력 차원(예: 628)에 맞는 수치 특징 벡터로 변환"""
+    rgb = img.convert("RGB").resize((64, 64))
+    arr = np.asarray(rgb, dtype=np.float32) / 255.0
 
-    if len(preds) == 1:
-        st.success(f"**예측 클래스:** `{preds[0]}`")
-        if hasattr(clf, "predict_proba"):
-            probs = clf.predict_proba(X)[0]
-            classes = getattr(clf, "classes_", [f"class_{i}" for i in range(len(probs))])
-            prob_df = pd.DataFrame({"클래스": classes, "확률": probs})
-            col1, col2 = st.columns([1, 2])
-            with col1:
-                st.dataframe(prob_df, use_container_width=True, hide_index=True)
-            with col2:
-                st.bar_chart(prob_df.set_index("클래스")["확률"])
+    # RGB 채널 축소(16x16x3 = 768) + 색상 히스토그램(3*16 = 48) 결합 후 타겟 차원으로 정렬
+    small = np.asarray(img.convert("RGB").resize((16, 16)), dtype=np.float32).flatten() / 255.0
+    hist_parts = []
+    for c in range(3):
+        h, _ = np.histogram(arr[:, :, c], bins=16, range=(0.0, 1.0))
+        h = h.astype(np.float32)
+        if h.sum() > 0:
+            h /= h.sum()
+        hist_parts.append(h)
+    combined = np.concatenate([small] + hist_parts)
+
+    if len(combined) >= target_dim:
+        vec = combined[:target_dim]
     else:
-        result_df = pd.DataFrame(X, columns=[f"x_{i}" for i in range(X.shape[1])])
-        result_df.insert(0, "예측_결과", preds)
-        if hasattr(clf, "predict_proba"):
-            probs = clf.predict_proba(X)
-            classes = getattr(clf, "classes_", [f"class_{i}" for i in range(probs.shape[1])])
-            for idx, cls_name in enumerate(classes):
-                result_df[f"확률_{cls_name}"] = probs[:, idx]
-        st.dataframe(result_df, use_container_width=True)
+        vec = np.pad(combined, (0, target_dim - len(combined)), mode="constant")
 
-        csv_bytes = result_df.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            label="예측 결과 CSV 다운로드",
-            data=csv_bytes,
-            file_name="predictions.csv",
-            mime="text/csv",
-        )
+    return vec.reshape(1, -1).astype(np.float64)
 
 
-st.title("🍊 로지스틱 회귀 분류기 웹 앱")
-st.caption("Orange3에서 학습한 로지스틱 회귀 모델을 Streamlit으로 서빙합니다.")
+def load_reference_dataset(uploaded_csv, default_csv: Path | None) -> pd.DataFrame | None:
+    if uploaded_csv is not None:
+        if uploaded_csv.name.endswith(".xlsx"):
+            return pd.read_excel(uploaded_csv)
+        return pd.read_csv(uploaded_csv)
+    if default_csv is not None and default_csv.exists():
+        if default_csv.suffix == ".xlsx":
+            return pd.read_excel(default_csv)
+        return pd.read_csv(default_csv)
+    return None
 
-default_file = find_default_model_file()
+
+def map_label_with_dataset(pred_label, df_ref: pd.DataFrame | None) -> str:
+    """데이터셋에 라벨 매핑 열(예: label/class/breed/품종명)이 있으면 함께 표시"""
+    if df_ref is None or df_ref.empty:
+        return str(pred_label)
+
+    # 예측값이 데이터셋의 행 인덱스나 코드 열과 일치하는지 탐색
+    for candidate_col in df_ref.columns:
+        col_str = candidate_col.lower()
+        if any(k in col_str for k in ("breed", "품종", "label", "class", "name", "이름")):
+            # 숫자 인덱스 형태인 경우
+            try:
+                idx = int(pred_label)
+                if candidate_col != df_ref.columns[-1] and 0 <= idx < len(df_ref):
+                    return f"{pred_label} ({df_ref.iloc[idx][candidate_col]})"
+            except (ValueError, TypeError):
+                pass
+    return str(pred_label)
+
+
+st.title("🐶 사진 업로드 품종 판별 웹앱")
+st.caption("강아지 사진을 업로드하면 데이터셋과 학습된 모델(`dog.pkcls`)을 바탕으로 품종을 판별합니다.")
+
+default_model = find_model_file()
+default_dataset = find_dataset_file()
 
 with st.sidebar:
-    st.header("모델 파일")
+    st.header("1. 모델 파일 설정")
     uploaded_model = st.file_uploader(
-        "모델 파일 직접 업로드 (.pkcls, .pkl)",
+        "모델 파일 (.pkcls, .pkl)",
         type=["pkcls", "pkl", "joblib"],
     )
 
-model_bytes = None
-source_label = None
+    st.header("2. 품종 데이터셋 설정")
+    uploaded_dataset = st.file_uploader(
+        "참조 데이터셋 업로드 (.csv, .xlsx)",
+        type=["csv", "xlsx"],
+    )
 
+model_bytes = None
+model_name = None
 if uploaded_model is not None:
     model_bytes = uploaded_model.getvalue()
-    source_label = uploaded_model.name
-elif default_file is not None:
-    model_bytes = default_file.read_bytes()
-    source_label = default_file.name
+    model_name = uploaded_model.name
+elif default_model is not None:
+    model_bytes = default_model.read_bytes()
+    model_name = default_model.name
 
 if model_bytes is None:
-    st.error("저장소에서 `.pkcls` 또는 `.pkl` 모델 파일을 찾을 수 없습니다.")
-    st.info("`dog.pkcls` 또는 `model.pkl` 파일을 `app.py`와 같은 폴더에 두거나 사이드바에서 업로드해 주세요.")
+    st.error("모델 파일(`dog.pkcls` 또는 `model.pkl`)을 찾을 수 없습니다.")
     st.stop()
 
 try:
-    clf, feature_names = load_model_from_bytes(model_bytes)
+    clf, n_features, classes = load_model_from_bytes(model_bytes)
 except Exception as e:
-    st.error(f"모델 로드 중 오류가 발생했습니다: {e}")
-    st.stop()
-
-with st.sidebar:
-    st.divider()
-    st.header("모델 정보")
-    st.write(f"- **불러온 파일:** `{source_label}`")
-    st.write(f"- **모델 타입:** `{type(clf).__name__}`")
-    st.write(f"- **입력 특성 수:** `{len(feature_names)}개`")
-    if hasattr(clf, "classes_"):
-        st.write(f"- **분류 클래스:** `{list(clf.classes_)}`")
-
-tab1, tab2 = st.tabs(["직접 입력(단건 예측)", "CSV 파일 업로드(일괄 예측)"])
-
-with tab1:
-    st.write("특성 값을 입력한 뒤 **예측하기** 버튼을 누르세요.")
-    input_values = []
-
-    cols_per_row = 4
-    for start in range(0, len(feature_names), cols_per_row):
-        row_cols = st.columns(cols_per_row)
-        for offset, feat_name in enumerate(feature_names[start : start + cols_per_row]):
-            with row_cols[offset]:
-                val = st.number_input(
-                    label=feat_name,
-                    value=0.0,
-                    step=0.1,
-                    format="%.4f",
-                    key=f"input_{feat_name}",
-                )
-                input_values.append(val)
-
-    if st.button("예측하기", type="primary"):
-        X_single = np.array([input_values], dtype=float)
-        render_prediction(clf, X_single)
-
-with tab2:
-    st.write(f"모델과 동일한 순서의 특성 열(`{len(feature_names)}개`)이 포함된 CSV 파일을 업로드하세요.")
-    uploaded_file = st.file_uploader("CSV 파일 선택", type=["csv"])
-
-    if uploaded_file is not None:
-        df_in = pd.read_csv(uploaded_file)
-        st.write("업로드 데이터 미리보기", df_in.head())
-
-        if all(col in df_in.columns for col in feature_names):
-            X_batch = df_in[feature_names].to_numpy(dtype=float)
-        else:
-            if df_in.shape[1] < len(feature_names):
-                st.error(
-                    f"CSV 열 개수({df_in.shape[1]})가 모델 요구 특성 수({len(feature_names)})보다 적습니다."
-                )
-                st.stop()
-            st.warning(
-                "특성 이름이 정확히 일치하지 않아 앞쪽 열 순서대로 입력합니다. "
-                "열 순서를 반드시 확인하세요."
-            )
-            X_batch = df_in.iloc[:, : len(feature_names)].to_numpy(dtype=float)
-
-        if st.button("일괄 예측 실행", type="primary"):
-            render_prediction(clf, X_batch)
+    st.error(f"모델 로드 오류
