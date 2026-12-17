@@ -10,7 +10,7 @@ st.set_page_config(
     layout="wide",
 )
 
-MODEL_PATH = Path(__file__).parent / "model.pkl"
+MODEL_PATH = Path(__file__).parent / "dog.pkcls"
 
 
 @st.cache_resource
